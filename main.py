@@ -2,9 +2,10 @@
 from pathlib import Path
 
 from src.trie import Trie
+from src.radix_tree import RadixTree
 from src.corpus import load_corpus
 from src.normalizer import normalize_text
-from src.spellchecker import spell_suggest
+from src.spellchecker import spell_suggest, levenshtein_distance
 from src.bigram import BigramModel
 from src.storage import load_user_data, save_user_data
 
@@ -13,42 +14,100 @@ DATA_FILE = Path("data/words.txt")
 USER_DATA_FILE = Path("data/user_words.json")
 
 
-def main():
+def load_dictionary():
 
-    # Create Trie
     trie = Trie()
+    radix = RadixTree()
 
-    print("Loading Persian dictionary...")
+    stats = load_corpus(DATA_FILE, trie)
+    load_corpus(DATA_FILE, radix)
 
-    try:
-        stats = load_corpus(DATA_FILE, trie)
-
-    except FileNotFoundError as error:
-        print(error)
-        return
-
-    # Load previous learning data
     user_data = load_user_data(USER_DATA_FILE)
 
-    # Restore learned word frequencies
-    for word, count in user_data["word_frequencies"].items():
-        trie.insert(word, count)
+    for word, frequency in user_data["word_frequencies"].items():
+        trie.insert(word, frequency)
+        radix.insert(word, frequency)
 
-    # Create Bigram model
-    bigram_model = BigramModel(
-        user_data["bigrams"]
-    )
+    return trie, radix, user_data, stats
 
-    previous_word = None
+
+def get_suggestions(
+    query,
+    trie,
+    radix,
+    bigram,
+    previous_word,
+    k
+):
+
+    suggestions = []
+
+    # Contextual suggestions
+    if previous_word:
+
+        contextual = bigram.suggest(
+            previous_word,
+            query,
+            k
+        )
+
+        suggestions.extend(contextual)
+
+    # Radix Tree autocomplete
+    autocomplete = radix.autocomplete(query, k)
+
+    for word in autocomplete:
+
+        if word not in suggestions:
+            suggestions.append(word)
+
+    # Spelling correction
+    if not suggestions:
+
+        corrections = spell_suggest(
+            query,
+            trie,
+            max_distance=2,
+            limit=k
+        )
+
+        suggestions.extend(corrections)
+
+    return suggestions[:k]
+
+
+def main():
+
+    print("=" * 50)
+    print("       PERSIAN SPELL CHECKER & AUTOCOMPLETE")
+    print("=" * 50)
+
+    try:
+        trie, radix, user_data, stats = load_dictionary()
+
+    except FileNotFoundError as error:
+        print(f"Error: {error}")
+        return
+
+    bigram = BigramModel(user_data["bigrams"])
+
+    previous_word = user_data.get("last_word")
 
     print("\nDictionary loaded successfully!")
-    print("-" * 45)
-
     print(f"Loaded entries: {stats['loaded']}")
-    print(f"Skipped entries: {stats['skipped']}")
     print(f"Unique words: {len(trie)}")
 
-    print("-" * 45)
+    print("\nChoose data structure:")
+    print("1. Trie")
+    print("2. Radix Tree")
+
+    mode = input("Your choice (1 or 2): ").strip()
+
+    if mode not in ("1", "2"):
+        print("Invalid choice. Using Radix Tree.")
+        mode = "2"
+
+    selected_tree = trie if mode == "1" else radix
 
     while True:
 
@@ -57,58 +116,45 @@ def main():
         )
 
         if query.strip().lower() == "exit":
-            print("Program finished.")
+            print("\nGoodbye!")
             break
 
         query = normalize_text(query)
 
         if not query:
-            print("Please enter a word or prefix.")
+            print("Please enter a valid word.")
             continue
 
         try:
             k = int(input("Number of suggestions (K): "))
 
+            if k <= 0:
+                print("K must be greater than zero.")
+                continue
+
         except ValueError:
             print("Please enter a valid number.")
             continue
 
-        if k <= 0:
-            print("K must be greater than zero.")
-            continue
-
         suggestions = []
 
-        # 1. Contextual Bigram suggestions
+        # Bigram suggestions
         if previous_word:
 
-            contextual = bigram_model.suggest(
-                previous_word,
-                query,
-                k
+            suggestions.extend(
+                bigram.suggest(previous_word, query, k)
             )
 
-            for word in contextual:
+        # Selected tree autocomplete
+        autocomplete = selected_tree.autocomplete(query, k)
 
-                if word not in suggestions:
-                    suggestions.append(word)
-
-        # 2. Autocomplete suggestions
-        autocomplete_results = trie.autocomplete(
-            query,
-            k
-        )
-
-        for word in autocomplete_results:
+        for word in autocomplete:
 
             if word not in suggestions:
                 suggestions.append(word)
 
-        # 3. Spelling suggestions
+        # Spelling correction
         if not suggestions:
-
-            print("\nNo autocomplete results.")
-            print("Checking spelling...")
 
             suggestions = spell_suggest(
                 query,
@@ -117,30 +163,30 @@ def main():
                 limit=k
             )
 
+        suggestions = suggestions[:k]
+
         if not suggestions:
             print("No suggestions found.")
             continue
 
-        print("\nAvailable suggestions:")
+        print("\nSuggestions:")
 
-        for index, word in enumerate(
-            suggestions, start=1
-        ):
+        for index, word in enumerate(suggestions, 1):
 
             frequency = trie.get_frequency(word)
 
+            distance = levenshtein_distance(query, word)
+
             print(
                 f"{index}. {word} "
-                f"| Frequency: {frequency}"
+                f"| Frequency: {frequency} "
+                f"| Distance: {distance}"
             )
 
-        # Learn from user selection
-        choice = input(
-            "\nSelect a word number (0 to skip): "
-        )
-
         try:
-            choice = int(choice)
+            choice = int(
+                input("\nSelect a suggestion (0 to skip): ")
+            )
 
         except ValueError:
             print("Invalid selection.")
@@ -155,8 +201,9 @@ def main():
 
         selected_word = suggestions[choice - 1]
 
-        # Increase selected word frequency
+        # Update frequencies in both trees
         trie.insert(selected_word, 1)
+        radix.insert(selected_word, 1)
 
         user_data["word_frequencies"][selected_word] = (
             user_data["word_frequencies"].get(
@@ -164,27 +211,28 @@ def main():
             ) + 1
         )
 
-        # Learn the relationship between consecutive selections
+        # Learn word transitions
         if previous_word:
 
-            bigram_model.add_transition(
+            bigram.add_transition(
                 previous_word,
                 selected_word
             )
 
         previous_word = selected_word
 
-        # Save updated data
-        user_data["bigrams"] = bigram_model.bigrams
+        user_data["bigrams"] = bigram.bigrams
+        user_data["last_word"] = selected_word
 
         save_user_data(
             USER_DATA_FILE,
             user_data
         )
 
-        print(f"\nLearned: {selected_word}")
-        print("User data saved successfully!")
+        print(f"\nSelected: {selected_word}")
+        print("Learning data saved successfully!")
 
 
 if __name__ == "__main__":
     main()
+
